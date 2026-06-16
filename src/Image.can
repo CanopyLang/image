@@ -1,0 +1,243 @@
+module Image exposing
+    ( ImageHandle, handleToInt
+    , Dimensions, Encoding(..)
+    , decode, dimensions, resize, encodeToFile, composite, release
+    , bitmap, bitmapHandle
+    )
+
+{-| Native image pixels as opaque handles — the `canopy/image` capability.
+
+Built on `canopy/native`'s `Native.Module`, this package decodes, resizes, encodes and
+composites images **entirely in native code**, where the platform codecs and the memory
+budget live. A 12-megapixel scan is ~48 MB decoded; round-tripping that through Hermes as
+base64 JSON would OOM. So **pixels never cross the ABI** — they live in the native
+`BlobRegistry`, and only an opaque integer `ImageHandle` crosses into Canopy. A producer
+(`decode`, `resize`, `composite`) returns a handle; a consumer (`encodeToFile`, the
+`bitmap` view, ML inference) takes the handle in.
+
+Every operation is a one-shot async `Cmd` — a `Task` over `Native.Module.call "Image"`,
+exactly like `Echo.send` is a `Task` over `Native.Module.call "Echo"`. There is no
+`subscription`, so this is an ordinary module, not an `effect module`. The host module is
+`com.canopyhost.modules.ImageModule` (Android) / the iOS `Image` `NativeModule`.
+
+    import Image
+    import Native.Module as NM
+
+    type Msg
+        = Loaded (Result NM.Error Image.ImageHandle)
+        | Saved (Result NM.Error String)
+
+    -- decode a picked photo (downsampled to a megapixel budget host-side):
+    Image.decode pickedUri Loaded
+
+    -- show it (zero-copy: the host reads the same blob the registry holds):
+    Image.bitmap [ A.width 320, A.height 240 ] handle
+
+    -- save a JPEG to the cache dir, get back a file:// uri:
+    Image.encodeToFile handle Image.Jpeg 0.9 Saved
+
+# Handles
+@docs ImageHandle, handleToInt
+
+# Metadata
+@docs Dimensions, Encoding
+
+# Operations
+@docs decode, dimensions, resize, encodeToFile, composite, release
+
+# Display
+@docs bitmap, bitmapHandle
+
+-}
+
+import Json.Decode as Decode
+import Json.Encode as Encode
+import Native.Module as NM
+import Task exposing (Task)
+import VirtualDom
+
+
+
+-- HANDLES
+
+
+{-| An opaque reference to a native bitmap living in the `canopy/native` `BlobRegistry`.
+
+Carries an int handle plus the pixel dimensions the producer reported (so layout code can
+size a `bitmap` view without another native round-trip). The constructor is NOT exposed —
+a handle is only ever minted by a native op (`decode`/`resize`/`composite`), so it cannot
+name a blob that does not exist. Release it with `release` when you are done (manual
+refcounting; the GC never sees the pixels). A handle consumed by two views must be released
+twice — `retain` is implicit in producing it once per consumer chain; if you fan a handle
+out, `release` each path.
+-}
+type ImageHandle
+    = ImageHandle Int Int Int
+
+
+{-| The raw integer behind a handle — for passing it into another capability's `argsJson`
+(e.g. an ML `RestoreEngine.process` that consumes a blob handle). -}
+handleToInt : ImageHandle -> Int
+handleToInt (ImageHandle h _ _) =
+    h
+
+
+{-| Pixel dimensions of a decoded image. -}
+type alias Dimensions =
+    { width : Int
+    , height : Int
+    }
+
+
+{-| Output container for `encodeToFile`. -}
+type Encoding
+    = Jpeg
+    | Png
+
+
+
+-- DECODERS (internal)
+
+
+handleDecoder : Decode.Decoder ImageHandle
+handleDecoder =
+    Decode.map3 ImageHandle
+        (Decode.field "image" Decode.int)
+        (Decode.field "width" Decode.int)
+        (Decode.field "height" Decode.int)
+
+
+dimensionsDecoder : Decode.Decoder Dimensions
+dimensionsDecoder =
+    Decode.map2 Dimensions
+        (Decode.field "width" Decode.int)
+        (Decode.field "height" Decode.int)
+
+
+
+-- OPERATIONS
+
+
+{-| Decode an image URI (`file://`, `content://`, or a picked-photo uri) into a native
+bitmap, **downsampled host-side to a megapixel budget** so a 12 MP source never decodes
+full-resolution first. Resolves with an `ImageHandle` carrying the decoded dimensions.
+
+    Image.decode "content://media/external/images/42" Loaded
+
+-}
+decode : String -> (Result NM.Error ImageHandle -> msg) -> Cmd msg
+decode uri toMsg =
+    NM.call "Image" "decode" (Encode.object [ ( "uri", Encode.string uri ) ]) handleDecoder
+        |> Task.attempt toMsg
+
+
+{-| Read just the pixel dimensions of an already-decoded handle (no copy). -}
+dimensions : ImageHandle -> (Result NM.Error Dimensions -> msg) -> Cmd msg
+dimensions (ImageHandle h _ _) toMsg =
+    NM.call "Image" "dimensions" (Encode.object [ ( "image", Encode.int h ) ]) dimensionsDecoder
+        |> Task.attempt toMsg
+
+
+{-| Resize a handle to fit within `maxWidth` x `maxHeight` (aspect-preserving), producing a
+NEW handle (the input handle is untouched — release both if you keep both). -}
+resize : ImageHandle -> Int -> Int -> (Result NM.Error ImageHandle -> msg) -> Cmd msg
+resize (ImageHandle h _ _) maxWidth maxHeight toMsg =
+    NM.call "Image"
+        "resize"
+        (Encode.object
+            [ ( "image", Encode.int h )
+            , ( "maxWidth", Encode.int maxWidth )
+            , ( "maxHeight", Encode.int maxHeight )
+            ]
+        )
+        handleDecoder
+        |> Task.attempt toMsg
+
+
+{-| Encode a handle to a `JPEG`/`PNG` file in the host cache dir; resolves with the
+`file://` uri. `quality` is 0..1 (ignored for PNG). The handle is not consumed. -}
+encodeToFile : ImageHandle -> Encoding -> Float -> (Result NM.Error String -> msg) -> Cmd msg
+encodeToFile (ImageHandle h _ _) encoding quality toMsg =
+    NM.call "Image"
+        "encodeToFile"
+        (Encode.object
+            [ ( "image", Encode.int h )
+            , ( "format", Encode.string (encodingToString encoding) )
+            , ( "quality", Encode.float quality )
+            ]
+        )
+        (Decode.field "uri" Decode.string)
+        |> Task.attempt toMsg
+
+
+{-| Composite `src` over `dst` at offset (`x`, `y`), producing a NEW handle (both inputs
+untouched). The watermark / sticker / before-after-bake primitive. -}
+composite : ImageHandle -> ImageHandle -> Int -> Int -> (Result NM.Error ImageHandle -> msg) -> Cmd msg
+composite (ImageHandle dst _ _) (ImageHandle src _ _) x y toMsg =
+    NM.call "Image"
+        "composite"
+        (Encode.object
+            [ ( "dst", Encode.int dst )
+            , ( "src", Encode.int src )
+            , ( "x", Encode.int x )
+            , ( "y", Encode.int y )
+            ]
+        )
+        handleDecoder
+        |> Task.attempt toMsg
+
+
+{-| Release one reference on a handle, freeing the native pixels at zero. The outcome is
+delivered to `toMsg` (almost always discarded with a no-op `msg`); release is best-effort
+and idempotent host-side. Forgetting to call this leaks native memory that the GC cannot
+reclaim — see `plan/canopy` handle discipline.
+
+    update msg model =
+        case msg of
+            DiscardedThumbnail handle ->
+                ( model, Image.release handle (always Ignored) )
+
+-}
+release : ImageHandle -> (Result NM.Error () -> msg) -> Cmd msg
+release (ImageHandle h _ _) toMsg =
+    NM.call "Image" "release" (Encode.object [ ( "image", Encode.int h ) ]) (Decode.succeed ())
+        |> Task.attempt toMsg
+
+
+
+-- DISPLAY
+
+
+{-| A native view that draws an `ImageHandle` directly — zero-copy: the host reads the same
+blob the registry already holds (no `file://` round-trip, no re-decode). Maps to the
+`CanopyBitmap` component (an `ImageView` on Android, a `UIImageView` on iOS); the handle is
+passed as the `bitmapHandle` prop. Size it with the usual `Native.Attributes` (width/height
+/flex). When the handle changes, a single targeted `updateProps` swaps the bitmap.
+
+    Image.bitmap [ A.width 320, A.height 240, A.borderRadius 12 ] handle
+
+-}
+bitmap : List (VirtualDom.Attribute msg) -> ImageHandle -> VirtualDom.Node msg
+bitmap attrs handle =
+    VirtualDom.node "CanopyBitmap" (bitmapHandle handle :: attrs) []
+
+
+{-| The `bitmapHandle` prop, for composing a `CanopyBitmap` by hand. Encodes the handle's
+int so the host can `nativeBlobGetBitmap` it. -}
+bitmapHandle : ImageHandle -> VirtualDom.Attribute msg
+bitmapHandle (ImageHandle h _ _) =
+    VirtualDom.property "bitmapHandle" (Encode.int h)
+
+
+
+-- HELPERS
+
+
+encodingToString : Encoding -> String
+encodingToString encoding =
+    case encoding of
+        Jpeg ->
+            "jpeg"
+
+        Png ->
+            "png"
