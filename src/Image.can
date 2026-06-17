@@ -1,5 +1,5 @@
 module Image exposing
-    ( ImageHandle, handleToInt
+    ( ImageHandle, handleToInt, adopt
     , Dimensions, Encoding(..)
     , decode, dimensions, resize, encodeToFile, composite, release
     , bitmap, bitmapHandle
@@ -80,6 +80,30 @@ type ImageHandle
 handleToInt : ImageHandle -> Int
 handleToInt (ImageHandle h _ _) =
     h
+
+
+{-| Adopt a raw BlobRegistry int that was minted by ANOTHER capability (e.g.
+`RestoreEngine.handleToInt restored`) as an `ImageHandle`, so `resize` / `composite` /
+`encodeToFile` can operate on it. All blob handles share one host registry, so this is just
+a typed wrapper — no copy, no native call.
+
+`width` / `height` are the caller's best knowledge (use `RestoreEngine.width`/`height`); they are
+.can-side metadata only — every native op reads the real pixels by the int, so passing `0 0` is
+safe when the dimensions are unknown.
+
+OWNERSHIP IS SHARED: the adopted handle names the SAME underlying blob as the minting capability's
+handle. Do NOT `release` the adopted handle — release it through the capability that minted it (else
+you double-free). `resize`/`composite` mint NEW handles and leave their inputs untouched, so release
+THOSE outputs normally.
+
+    -- bake a watermark + resolution cap into a restored blob before saving:
+    Image.resize (Image.adopt (RestoreEngine.handleToInt restored)
+                      (RestoreEngine.width restored) (RestoreEngine.height restored))
+        maxEdge maxEdge Resized
+-}
+adopt : Int -> Int -> Int -> ImageHandle
+adopt handle w h =
+    ImageHandle handle w h
 
 
 {-| Pixel dimensions of a decoded image. -}
