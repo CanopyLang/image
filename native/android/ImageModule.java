@@ -107,7 +107,35 @@ public final class ImageModule {
       reject(callId, "rejected", "decode failed: " + uri);
       return;
     }
+    bmp = applyExifOrientation(cr, parsed, bmp);  // honor EXIF rotation (sideways portrait fix)
     resolveBitmap(callId, bmp);  // puts + recycles, returns {image,width,height}
+  }
+
+  /** Rotate a freshly-decoded bitmap to match the source's EXIF orientation (a portrait phone photo
+   * stores landscape pixels + orientation=6). Best-effort; asset:// and http:// sources without EXIF
+   * fall through unchanged. */
+  private static Bitmap applyExifOrientation(ContentResolver cr, Uri uri, Bitmap bmp) {
+    try (InputStream in = open(cr, uri)) {
+      if (in == null) return bmp;
+      int o = new android.media.ExifInterface(in).getAttributeInt(
+          android.media.ExifInterface.TAG_ORIENTATION, android.media.ExifInterface.ORIENTATION_NORMAL);
+      android.graphics.Matrix m = new android.graphics.Matrix();
+      switch (o) {
+        case android.media.ExifInterface.ORIENTATION_ROTATE_90:  m.postRotate(90);  break;
+        case android.media.ExifInterface.ORIENTATION_ROTATE_180: m.postRotate(180); break;
+        case android.media.ExifInterface.ORIENTATION_ROTATE_270: m.postRotate(270); break;
+        case android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL: m.postScale(-1f, 1f); break;
+        case android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL:   m.postScale(1f, -1f); break;
+        case android.media.ExifInterface.ORIENTATION_TRANSPOSE:  m.postRotate(90);  m.postScale(-1f, 1f); break;
+        case android.media.ExifInterface.ORIENTATION_TRANSVERSE: m.postRotate(270); m.postScale(-1f, 1f); break;
+        default: return bmp;
+      }
+      Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+      if (rotated != bmp) bmp.recycle();
+      return rotated;
+    } catch (Throwable t) {
+      return bmp;
+    }
   }
 
   // ---- dimensions -----------------------------------------------------------
