@@ -3,9 +3,9 @@
 // Reached via the shared JNI-module mechanism: C++ canopy::JniModule("Image").invoke(ctx)
 // parks ctx.complete keyed by callId and calls this class's static invoke(method, argsJson,
 // callId). We do the real work — decode (DOWNSAMPLED to a megapixel budget), resize,
-// encodeToFile, composite, release — on a worker thread, move android.graphics.Bitmap
+// encodeToFile, composite — on a worker thread, move android.graphics.Bitmap
 // pixels in/out of the shared C++ BlobRegistry via CanopyBlobs, and call
-// CanopyHostJni.resolveModule(callId, errJson, resultJson) when done.
+// ModuleReply.ok / ModuleReply.err when done.
 //
 // Threading: invoke() returns immediately; the heavy work runs on a single-thread executor
 // so the JS/main thread is never blocked by a decode. resolveModule hops the completion back
@@ -14,8 +14,9 @@
 // Handle discipline: a producing method (decode/resize/composite) PUTs a Bitmap into the
 // registry and returns its int handle in {"image":h,"width":w,"height":h}. The Java Bitmap
 // it built is recycled after the put (the pixels now live in the native Blob). A consuming
-// method (encodeToFile) GETs the Bitmap back from the handle, uses it, and recycles its copy.
-// release drops a registry reference. Pixels NEVER cross as JSON.
+// method (encodeToFile, through CanopyBlobs.compressTo) GETs the Bitmap back from the handle,
+// uses it, and recycles its copy. Releasing a handle is the host "Blob" module's job
+// (Native.Blob.release), not this module's. Pixels NEVER cross as JSON.
 //
 // Wire contract (must match image.js / Image.can):
 //   decode       {uri}                          -> {image,width,height}
@@ -23,7 +24,6 @@
 //   resize       {image,maxWidth,maxHeight}      -> {image,width,height}
 //   encodeToFile {image,format:"jpeg"|"png",quality:0..1} -> {uri:"file://…"}
 //   composite    {dst,src,x,y}                   -> {image,width,height}
-//   release      {image}                         -> null
 
 package com.canopyhost.modules;
 
@@ -35,7 +35,8 @@ import android.graphics.Canvas;
 import android.net.Uri;
 
 import com.canopyhost.CanopyBlobs;
-import com.canopyhost.CanopyHostJni;
+import com.canopyhost.CanopyImageCodec;
+import com.canopyhost.ModuleReply;
 import com.canopyhost.MainActivity;
 
 import org.json.JSONObject;
@@ -66,11 +67,10 @@ public final class ImageModule {
           case "resize":       doResize(args, callId); break;
           case "encodeToFile": doEncodeToFile(args, callId); break;
           case "composite":    doComposite(args, callId); break;
-          case "release":      doRelease(args, callId); break;
-          default:             reject(callId, "module_not_found", "Image." + method);
+          default:             ModuleReply.err(callId, "module_not_found", "Image." + method);
         }
       } catch (Throwable t) {
-        reject(callId, "rejected", String.valueOf(t.getMessage()));
+        ModuleReply.err(callId, "rejected", String.valueOf(t.getMessage()));
       }
     });
   }
@@ -91,7 +91,7 @@ public final class ImageModule {
       BitmapFactory.decodeStream(in, null, bounds);
     }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-      reject(callId, "rejected", "could not read image bounds: " + uri);
+      ModuleReply.err(callId, "rejected", "could not read image bounds: " + uri);
       return;
     }
 
@@ -104,7 +104,7 @@ public final class ImageModule {
       bmp = BitmapFactory.decodeStream(in, null, opts);
     }
     if (bmp == null) {
-      reject(callId, "rejected", "decode failed: " + uri);
+      ModuleReply.err(callId, "rejected", "decode failed: " + uri);
       return;
     }
     bmp = applyExifOrientation(cr, parsed, bmp);  // honor EXIF rotation (sideways portrait fix)
@@ -143,13 +143,13 @@ public final class ImageModule {
   private static void doDimensions(JSONObject args, String callId) throws Exception {
     int handle = args.getInt("image");
     Bitmap bmp = CanopyBlobs.nativeBlobGetBitmap(handle);
-    if (bmp == null) { reject(callId, "rejected", "unknown handle " + handle); return; }
+    if (bmp == null) { ModuleReply.err(callId, "rejected", "unknown handle " + handle); return; }
     int w = bmp.getWidth(), h = bmp.getHeight();
     bmp.recycle();
     JSONObject out = new JSONObject();
     out.put("width", w);
     out.put("height", h);
-    resolve(callId, out.toString());
+    ModuleReply.ok(callId, out.toString());
   }
 
   // ---- resize (aspect-preserving, fit within maxWidth x maxHeight) ----------
@@ -159,7 +159,7 @@ public final class ImageModule {
     int maxW = args.getInt("maxWidth");
     int maxH = args.getInt("maxHeight");
     Bitmap src = CanopyBlobs.nativeBlobGetBitmap(handle);
-    if (src == null) { reject(callId, "rejected", "unknown handle " + handle); return; }
+    if (src == null) { ModuleReply.err(callId, "rejected", "unknown handle " + handle); return; }
 
     double scale = Math.min((double) maxW / src.getWidth(), (double) maxH / src.getHeight());
     if (scale >= 1.0) {
@@ -183,23 +183,22 @@ public final class ImageModule {
     int handle = args.getInt("image");
     String format = args.optString("format", "jpeg");
     double quality = args.optDouble("quality", 0.9);
-    Bitmap bmp = CanopyBlobs.nativeBlobGetBitmap(handle);
-    if (bmp == null) { reject(callId, "rejected", "unknown handle " + handle); return; }
-
-    boolean png = "png".equalsIgnoreCase(format);
-    Bitmap.CompressFormat fmt = png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG;
-    int q = (int) Math.round(Math.max(0.0, Math.min(1.0, quality)) * 100);
 
     File dir = context().getCacheDir();
-    File out = new File(dir, "canopy-img-" + handle + "-" + System.nanoTime() + (png ? ".png" : ".jpg"));
+    File out = new File(dir, "canopy-img-" + handle + "-" + System.nanoTime() + CanopyImageCodec.extension(format));
+    boolean ok;
     try (FileOutputStream fos = new FileOutputStream(out)) {
-      bmp.compress(fmt, q, fos);
+      ok = CanopyBlobs.compressTo(handle, format, quality, fos);
+    } catch (CanopyBlobs.UnknownHandleException e) {
+      out.delete();
+      ModuleReply.err(callId, "rejected", e.getMessage());
+      return;
     }
-    bmp.recycle();
+    if (!ok) { out.delete(); ModuleReply.err(callId, "rejected", "bitmap compress failed"); return; }
 
     JSONObject res = new JSONObject();
     res.put("uri", Uri.fromFile(out).toString());  // file://…
-    resolve(callId, res.toString());
+    ModuleReply.ok(callId, res.toString());
   }
 
   // ---- composite (src over dst at x,y -> new handle) ------------------------
@@ -214,7 +213,7 @@ public final class ImageModule {
     if (dst == null || src == null) {
       if (dst != null) { dst.recycle(); }
       if (src != null) { src.recycle(); }
-      reject(callId, "rejected", "unknown handle in composite");
+      ModuleReply.err(callId, "rejected", "unknown handle in composite");
       return;
     }
     Bitmap out = dst.copy(Bitmap.Config.ARGB_8888, true);  // mutable target
@@ -223,14 +222,6 @@ public final class ImageModule {
     dst.recycle();
     src.recycle();
     resolveBitmap(callId, out);
-  }
-
-  // ---- release --------------------------------------------------------------
-
-  private static void doRelease(JSONObject args, String callId) throws Exception {
-    int handle = args.getInt("image");
-    CanopyBlobs.nativeBlobRelease(handle);
-    resolve(callId, "null");
   }
 
   // ---- helpers --------------------------------------------------------------
@@ -265,33 +256,18 @@ public final class ImageModule {
     int w = bmp.getWidth(), h = bmp.getHeight();
     int handle = CanopyBlobs.put(bmp);   // coerces to ARGB_8888 + puts (refcount 1)
     bmp.recycle();                       // pixels now live in the native Blob
-    if (handle == 0) { reject(callId, "rejected", "blob put failed"); return; }
+    if (handle == 0) { ModuleReply.err(callId, "rejected", "blob put failed"); return; }
     JSONObject out = new JSONObject();
     out.put("image", handle);
     out.put("width", w);
     out.put("height", h);
-    resolve(callId, out.toString());
+    ModuleReply.ok(callId, out.toString());
   }
 
   private static Context context() {
     Context c = MainActivity.appContext();
     if (c == null) { throw new IllegalStateException("Image: no app context"); }
     return c;
-  }
-
-  private static void resolve(String callId, String resultJson) {
-    CanopyHostJni.resolveModule(callId, "", resultJson);  // "" err => success
-  }
-
-  private static void reject(String callId, String code, String message) {
-    try {
-      JSONObject err = new JSONObject();
-      err.put("code", code);
-      err.put("message", message == null ? "" : message);
-      CanopyHostJni.resolveModule(callId, err.toString(), "");
-    } catch (Exception e) {
-      CanopyHostJni.resolveModule(callId, "{\"code\":\"rejected\"}", "");
-    }
   }
 
   private ImageModule() {}

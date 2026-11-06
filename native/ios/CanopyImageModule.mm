@@ -3,8 +3,8 @@
 // iOS analog of android/.../modules/ImageModule.java. Adopts the §4.1 CanopyModule protocol;
 // the §4.2 CanopyNativeModuleBridge wraps it into a canopy::NativeModule and registers it,
 // so __canopy_call(module="Image", method, argsJson, callId) routes here. We do the real work
-// — decode (DOWNSAMPLED to a megapixel budget), dimensions, resize, encodeToFile, composite,
-// release — on a background GCD queue, move UIImage pixels in/out of the ONE shared C++
+// — decode (DOWNSAMPLED to a megapixel budget), dimensions, resize, encodeToFile, composite —
+// on a background GCD queue, move UIImage pixels in/out of the ONE shared C++
 // canopy::globalBlobRegistry() via the §6.3 UIImage<->Blob bridge, and call the CanopyComplete
 // block (errJson nil = success). The block already hops to the JS thread via the registry's
 // postToJs (CanopyModules.cpp:62-70), so calling it from a background queue is correct — there
@@ -12,8 +12,9 @@
 //
 // Handle discipline (mirrors the Android module exactly): a PRODUCER (decode/resize/composite)
 // PUTs a UIImage into the registry and returns {"image":h,"width":w,"height":h}. A CONSUMER
-// (encodeToFile/dimensions) GETs the image back from the handle and uses it. release drops a
-// registry reference. Pixels NEVER cross as JSON — only the int handle.
+// (encodeToFile/dimensions) GETs the image back from the handle and uses it. Releasing a handle
+// is the host "Blob" module's job (Native.Blob.release). Pixels NEVER cross as JSON — only the
+// int handle.
 //
 // Wire contract (must match image.js / Image.can and ImageModule.java):
 //   decode       {uri}                                   -> {image,width,height}
@@ -21,7 +22,6 @@
 //   resize       {image,maxWidth,maxHeight}               -> {image,width,height}
 //   encodeToFile {image,format:"jpeg"|"png",quality:0..1} -> {uri:"file://…"}
 //   composite    {dst,src,x,y}                            -> {image,width,height}
-//   release      {image}                                  -> null
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -65,8 +65,7 @@ static const double kMaxMegapixels = 4.0;
       ![method isEqualToString:@"dimensions"] &&
       ![method isEqualToString:@"resize"] &&
       ![method isEqualToString:@"encodeToFile"] &&
-      ![method isEqualToString:@"composite"] &&
-      ![method isEqualToString:@"release"]) {
+      ![method isEqualToString:@"composite"]) {
     return NO;  // unknown method -> dispatcher reports -1 / ModuleNotFound
   }
 
@@ -78,7 +77,6 @@ static const double kMaxMegapixels = 4.0;
       else if ([method isEqualToString:@"resize"])      { [self doResize:args complete:complete]; }
       else if ([method isEqualToString:@"encodeToFile"]){ [self doEncodeToFile:args complete:complete]; }
       else if ([method isEqualToString:@"composite"])   { [self doComposite:args complete:complete]; }
-      else if ([method isEqualToString:@"release"])     { [self doRelease:args complete:complete]; }
     } @catch (NSException *e) {
       CanopyReject(complete, @"rejected", e.reason ?: @"image error");
     }
@@ -178,14 +176,6 @@ static const double kMaxMegapixels = 4.0;
   int w = blob ? blob->width : 0;
   int hgt = blob ? blob->height : 0;
   CanopyResolve(complete, @{ @"image": @(out), @"width": @(w), @"height": @(hgt) });
-}
-
-// ---- release ------------------------------------------------------------------------------
-
-- (void)doRelease:(NSDictionary *)args complete:(CanopyComplete)complete {
-  canopy::BlobHandle h = (canopy::BlobHandle)[args[@"image"] intValue];
-  canopy::globalBlobRegistry().release(h);
-  CanopyResolveNull(complete);
 }
 
 // ---- helpers ------------------------------------------------------------------------------

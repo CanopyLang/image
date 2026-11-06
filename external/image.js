@@ -3,7 +3,7 @@
 // IMPORTANT: src/Image.can does NOT `foreign import` this file. Every native call it makes
 // goes through `Native.Module` (canopy/native's external/native-module.js): the generic
 // __canopy_call ABI, module "Image", methods decode/dimensions/resize/encodeToFile/composite
-// /release. The REAL work lives in the host module:
+// (a handle is released through the host "Blob" module, Native.Blob.release). The REAL work lives in the host module:
 //   • Android: com.canopyhost.modules.ImageModule  (BitmapFactory/ImageDecoder + the blob bridge)
 //   • iOS:     the "Image" NativeModule (CGImageSource + the CGImage<->Blob bridge)
 //
@@ -21,7 +21,6 @@
 //   resize       args {image, maxWidth, maxHeight} -> {image:<handle>, width, height}
 //   encodeToFile args {image, format:"jpeg"|"png", quality:0..1} -> {uri:"file://…"}
 //   composite    args {dst, src, x, y}             -> {image:<handle>, width, height}
-//   release      args {image}                      -> null
 // Binary NEVER appears here: only int handles + JSON. A handle names a Blob in the native
 // BlobRegistry (canopy/native host/shared/cpp/CanopyBlobs.h).
 
@@ -67,9 +66,6 @@ function _Image_installMock(bus) {
                     var h3 = put(d.w, d.h);
                     return resolve('', JSON.stringify({ image: h3, width: d.w, height: d.h }));
                 }
-                case 'release':
-                    delete blobs[args.image];
-                    return resolve('', 'null');
                 default:
                     return resolve(JSON.stringify({ code: 'module_not_found', message: 'Image.' + method }), '');
             }
